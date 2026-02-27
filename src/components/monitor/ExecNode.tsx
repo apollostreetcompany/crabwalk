@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { Handle, Position } from '@xyflow/react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { CheckCircle, Copy, Check, Loader2, Terminal, XCircle } from 'lucide-react'
@@ -80,11 +80,19 @@ function streamStyle(stream: MonitorExecOutputChunk['stream']): string {
 export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps) {
   const [expanded, setExpanded] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [now, setNow] = useState(() => Date.now())
   const status = statusConfig[data.status]
   const StatusIcon = status.icon
 
   const preview = useMemo(() => tailLinesFromChunks(data.outputs, 3), [data.outputs])
   const hasOutput = data.outputs.length > 0
+
+  useEffect(() => {
+    if (data.status !== 'running') return
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [data.status, data.startedAt])
 
   const handleCopyPid = useCallback((e: React.MouseEvent) => {
     e.stopPropagation()
@@ -93,12 +101,18 @@ export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps
     setTimeout(() => setCopied(false), 1500)
   }, [data.pid])
 
-  const displayDuration =
-    data.durationMs != null
-      ? formatDuration(data.durationMs)
-      : data.completedAt != null
-        ? formatDuration(Math.max(0, data.completedAt - data.startedAt))
-        : null
+  const displayDurationMs =
+    data.status === 'running'
+      ? Math.max(0, now - data.startedAt)
+      : data.durationMs != null
+        ? data.durationMs
+        : data.completedAt != null
+          ? Math.max(0, data.completedAt - data.startedAt)
+          : null
+
+  const displayDuration = displayDurationMs != null
+    ? formatDuration(displayDurationMs)
+    : null
 
   return (
     <motion.div
@@ -133,11 +147,19 @@ export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps
         <span
           className={`
             ml-1 px-2 py-0.5 rounded-md border text-[11px] font-console truncate max-w-[220px]
-            border-shell-700 ${status.badgeColor}
+            border-shell-700 text-shell-200 bg-shell-800
           `}
           title={data.command}
         >
           {data.command}
+        </span>
+        <span
+          className={`
+            px-1.5 py-0.5 rounded border text-[10px] font-display uppercase tracking-wide
+            border-shell-700 ${status.badgeColor}
+          `}
+        >
+          {status.label}
         </span>
         <div className="ml-auto flex items-center gap-1.5">
           <button
@@ -193,10 +215,12 @@ export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps
           </span>
         )}
         {displayDuration && (
-          <span className="text-neon-cyan">{displayDuration}</span>
-        )}
-        {data.status === 'running' && (
-          <span className="text-neon-peach">live</span>
+          <span className={data.status === 'running' ? 'text-neon-cyan' : 'text-shell-300'}>
+            <span className="text-shell-500">
+              {data.status === 'running' ? 'elapsed:' : 'duration:'}
+            </span>{' '}
+            {displayDuration}
+          </span>
         )}
       </div>
 
@@ -230,7 +254,7 @@ export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps
                   </span>
                   <span>{formatTime(chunk.timestamp)}</span>
                 </div>
-                <pre className="font-console text-[11px] whitespace-pre-wrap wrap-break-workds">
+                <pre className="font-console text-[11px] whitespace-pre-wrap break-words">
                   {chunk.text}
                 </pre>
               </div>
@@ -247,4 +271,3 @@ export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps
     </motion.div>
   )
 })
-
