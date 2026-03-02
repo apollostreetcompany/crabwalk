@@ -11,6 +11,7 @@ import type {
   SessionInfo,
 } from './protocol'
 import { parseSessionKey } from './protocol'
+import { extractExecFromToolEvent } from './exec-extractor'
 
 export function sessionInfoToMonitor(info: SessionInfo): MonitorSession {
   const parsed = parseSessionKey(info.key)
@@ -205,8 +206,10 @@ export function parseEventFrame(
 
     // Process tool events (tool_use, tool_result)
     if (agentEvent.data?.type === 'tool_use' || agentEvent.data?.type === 'tool_result') {
+      const execEvent = extractExecFromToolEvent(agentEvent)
       return {
         action: agentEventToAction(agentEvent),
+        execEvent: execEvent ?? undefined,
         session: agentEvent.sessionKey ? {
           key: agentEvent.sessionKey,
           status: 'thinking',

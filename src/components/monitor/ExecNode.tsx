@@ -33,6 +33,18 @@ function tailLinesFromChunks(chunks: MonitorExecOutputChunk[], maxLines: number)
   return lines.slice(-maxLines).join('\n').trim()
 }
 
+function formatCommandLabel(command: string, maxChars = 96): string {
+  const firstLine = command.split(/\r?\n/)[0]?.trim() ?? ''
+  if (!firstLine) return 'exec'
+
+  const isMultiline = command.includes('\n')
+  const truncated = firstLine.length > maxChars
+    ? `${firstLine.slice(0, Math.max(0, maxChars - 1))}…`
+    : firstLine
+
+  return isMultiline ? `${truncated} ...` : truncated
+}
+
 const statusConfig: Record<
   MonitorExecProcess['status'],
   {
@@ -86,6 +98,8 @@ export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps
 
   const preview = useMemo(() => tailLinesFromChunks(data.outputs, 3), [data.outputs])
   const hasOutput = data.outputs.length > 0
+  const commandLabel = useMemo(() => formatCommandLabel(data.command), [data.command])
+  const sourceLabel = data.id.startsWith('exec-tool-') ? 'agent tool' : 'native exec'
 
   useEffect(() => {
     if (data.status !== 'running') return
@@ -151,7 +165,7 @@ export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps
           `}
           title={data.command}
         >
-          {data.command}
+          {commandLabel}
         </span>
         <span
           className={`
@@ -202,10 +216,19 @@ export const ExecNode = memo(function ExecNode({ data, selected }: ExecNodeProps
         <span className="text-crab-600">&gt;</span> {formatTime(data.lastActivityAt)}
       </div>
 
+      <div className="font-console text-[11px] text-shell-500 mb-1.5">
+        Source: <span className="text-shell-300">{sourceLabel}</span>
+      </div>
+
       <div className="font-console text-xs text-shell-400 mb-1.5 flex gap-2 flex-wrap">
         <span>
           <span className="text-shell-500">pid:</span> {data.pid}
         </span>
+        {data.sessionId && (
+          <span className="max-w-[220px] truncate" title={data.sessionId}>
+            <span className="text-shell-500">session:</span> {data.sessionId}
+          </span>
+        )}
         {data.exitCode != null && (
           <span>
             <span className="text-shell-500">exit:</span>{' '}

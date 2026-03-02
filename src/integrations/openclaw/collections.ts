@@ -365,12 +365,25 @@ export function addExecEvent(event: MonitorExecEvent) {
         draft.command = event.command || draft.command || EXEC_PLACEHOLDER_COMMAND
         draft.exitCode = event.exitCode ?? draft.exitCode
         draft.durationMs = event.durationMs ?? draft.durationMs
+        draft.lastActivityAt = event.timestamp
+
+        if (event.output) {
+          const chunk: MonitorExecOutputChunk = {
+            id: `${event.id}-completed-output`,
+            stream: event.stream || 'stdout',
+            text: event.output,
+            timestamp: event.timestamp,
+          }
+          const capped = capExecOutputs([...draft.outputs, chunk])
+          draft.outputs = capped.outputs
+          draft.outputTruncated = draft.outputTruncated || capped.truncated
+        }
+
         const completedAt = draft.durationMs != null
           ? draft.startedAt + draft.durationMs
           : event.timestamp
         draft.completedAt = completedAt
         draft.status = completedStatus
-        draft.lastActivityAt = event.timestamp
       })
       return
     }
@@ -383,6 +396,19 @@ export function addExecEvent(event: MonitorExecEvent) {
       ? placeholder.startedAt + placeholder.durationMs
       : event.timestamp
     placeholder.status = completedStatus
+
+    if (event.output) {
+      const chunk: MonitorExecOutputChunk = {
+        id: `${event.id}-completed-output`,
+        stream: event.stream || 'stdout',
+        text: event.output,
+        timestamp: event.timestamp,
+      }
+      const capped = capExecOutputs([chunk])
+      placeholder.outputs = capped.outputs
+      placeholder.outputTruncated = capped.truncated
+    }
+
     execsCollection.insert(placeholder)
   }
 }
