@@ -203,7 +203,7 @@ export interface MonitorExecEvent {
   timestamp: number
 }
 
-export type MonitorExecProcessStatus = 'running' | 'completed' | 'failed'
+export type MonitorExecProcessStatus = 'running' | 'succeeded' | 'failed' | 'timed_out' | 'completed'
 
 export interface MonitorExecOutputChunk {
   id: string

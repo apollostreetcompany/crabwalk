@@ -1,8 +1,9 @@
 import fs from 'fs'
 import path from 'path'
 import type { MonitorSession, MonitorAction, MonitorExecEvent } from './protocol'
+import { resolveCrabwalkDataDir } from './data-dir'
 
-const DATA_DIR = path.join(process.cwd(), 'data')
+const DATA_DIR = resolveCrabwalkDataDir()
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json')
 const ACTIONS_FILE = path.join(DATA_DIR, 'actions.jsonl')
 const EXEC_EVENTS_FILE = path.join(DATA_DIR, 'exec-events.jsonl')
@@ -166,6 +167,7 @@ class PersistenceService {
     sessionCount: number
     actionCount: number
     execEventCount: number
+    dataDir: string
   } {
     return {
       enabled: this.enabled,
@@ -173,6 +175,7 @@ class PersistenceService {
       sessionCount: this.sessions.size,
       actionCount: this.actions.length,
       execEventCount: this.execEvents.length,
+      dataDir: DATA_DIR,
     }
   }
 
@@ -188,9 +191,12 @@ class PersistenceService {
     // Check if action already exists (by id)
     const existingIdx = this.actions.findIndex((a) => a.id === action.id)
     if (existingIdx >= 0) {
-      // Update existing action
+      // Update existing action in-memory.
+      // IMPORTANT: Do NOT rewrite the entire actions.jsonl on every update.
+      // This file can be tens of MB and frequent rewrites will peg CPU and make the server unresponsive.
       this.actions[existingIdx] = action
-      this.saveActions()
+      // Append the updated action as a new JSONL line (log-structured; last-write-wins at hydrate time).
+      this.appendAction(action)
     } else {
       // Add new action
       this.actions.push(action)
@@ -210,7 +216,8 @@ class PersistenceService {
     const existingIdx = this.execEvents.findIndex((e) => e.id === event.id)
     if (existingIdx >= 0) {
       this.execEvents[existingIdx] = event
-      this.saveExecEvents()
+      // Same rationale as actions: append updates instead of rewriting the whole file.
+      this.appendExecEvent(event)
     } else {
       this.execEvents.push(event)
       this.appendExecEvent(event)

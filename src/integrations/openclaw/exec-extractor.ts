@@ -2,6 +2,7 @@ import type { AgentEvent, MonitorExecEvent } from './protocol'
 
 export interface PendingExec {
   toolUseSeq: number
+  toolCallId: string
   runId: string
   sessionKey?: string
   command: string
@@ -12,10 +13,12 @@ export interface PendingExec {
   yieldMs?: number
   timeout?: number
   sessionId?: string
+  pid: number
 }
 
 interface PendingProcessToolUse {
   toolUseSeq: number
+  toolCallId: string
   runId: string
   sessionKey?: string
   action: string
@@ -42,17 +45,32 @@ interface ParsedToolResult {
   status?: string
   running?: boolean
   completed?: boolean
+  timedOut?: boolean
+}
+
+interface NormalizedToolEvent {
+  phase: 'start' | 'update' | 'result'
+  toolName?: string
+  toolCallId?: string
+  payload?: unknown
+  isError?: boolean
 }
 
 type UnknownRecord = Record<string, unknown>
 
 const pendingExecs = new Map<string, PendingExec>()
 const pendingProcessUses = new Map<string, PendingProcessToolUse>()
+const pendingExecByToolCallId = new Map<string, string>()
+const pendingProcessByToolCallId = new Map<string, string>()
 const activeExecs = new Map<string, ActiveExec>()
 const activeExecBySessionId = new Map<string, string>()
 
 function mapKey(runId: string, seq: number): string {
   return `${runId}-${seq}`
+}
+
+function toolCallLookupKey(runId: string, toolCallId: string): string {
+  return `${runId}::${toolCallId}`
 }
 
 function asRecord(value: unknown): UnknownRecord | undefined {
@@ -81,6 +99,25 @@ function asBoolean(value: unknown): boolean | undefined {
     if (normalized === 'false') return false
   }
   return undefined
+}
+
+function normalizeToolCallId(event: AgentEvent, input?: string): string {
+  const explicit = input?.trim()
+  if (explicit) return explicit
+  return `seq-${event.seq}`
+}
+
+function sanitizeIdPart(value: string): string {
+  return value.replace(/[^A-Za-z0-9._:-]/g, '_')
+}
+
+function pidFromToolCallId(toolCallId: string, fallback: number): number {
+  const numericTail = /(\d+)(?!.*\d)/.exec(toolCallId)
+  if (numericTail?.[1]) {
+    const parsed = Number.parseInt(numericTail[1], 10)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return fallback
 }
 
 function extractTextFromUnknown(value: unknown): string {
@@ -142,7 +179,7 @@ function lookupField(record: UnknownRecord | undefined, field: string): unknown 
     return record[field]
   }
 
-  for (const nestedKey of ['result', 'data', 'payload']) {
+  for (const nestedKey of ['result', 'data', 'payload', 'details']) {
     const nested = asRecord(record[nestedKey])
     if (nested && Object.prototype.hasOwnProperty.call(nested, field)) {
       return nested[field]
@@ -171,8 +208,15 @@ function extractExitCodeFromText(text: string): number | undefined {
 }
 
 function extractSessionIdFromText(text: string): string | undefined {
-  const match = /sessionId\s*["']?\s*[:=]\s*["']?([A-Za-z0-9._:-]+)/i.exec(text)
-  return match?.[1]
+  const patterns = [
+    /sessionId\s*["']?\s*[:=]\s*["']?([A-Za-z0-9._:-]+)/i,
+    /session_id\s*["']?\s*[:=]\s*["']?([A-Za-z0-9._:-]+)/i,
+  ]
+  for (const pattern of patterns) {
+    const match = pattern.exec(text)
+    if (match?.[1]) return match[1]
+  }
+  return undefined
 }
 
 function cleanResultOutput(text: string): string {
@@ -223,7 +267,7 @@ function parseToolResult(content: unknown): ParsedToolResult {
 
   const durationMs = asNumber(lookupField(structured, 'durationMs'))
   const sessionId = asString(lookupField(structured, 'sessionId')) ?? extractSessionIdFromText(rawText)
-
+  const timedOut = asBoolean(lookupField(structured, 'timedOut'))
   const status = asString(lookupField(structured, 'status'))
   const running = asBoolean(lookupField(structured, 'running'))
   const completed = asBoolean(lookupField(structured, 'completed'))
@@ -238,6 +282,7 @@ function parseToolResult(content: unknown): ParsedToolResult {
     status,
     running,
     completed,
+    timedOut,
   }
 }
 
@@ -249,6 +294,10 @@ function extractExecCommand(input: unknown): string {
 
   if (typeof record.command === 'string' && record.command.trim()) {
     return record.command
+  }
+
+  if (typeof record.cmd === 'string' && record.cmd.trim()) {
+    return record.cmd
   }
 
   if (Array.isArray(record.command)) {
@@ -283,6 +332,54 @@ function findLatestPendingProcess(runId: string): [string, PendingProcessToolUse
     }
   }
   return winner
+}
+
+function findPendingExec(runId: string, toolCallId?: string): [string, PendingExec] | undefined {
+  if (toolCallId) {
+    const mappedKey = pendingExecByToolCallId.get(toolCallLookupKey(runId, toolCallId))
+    if (mappedKey) {
+      const pending = pendingExecs.get(mappedKey)
+      if (pending) return [mappedKey, pending]
+    }
+  }
+  return findLatestPendingExec(runId)
+}
+
+function findPendingProcess(runId: string, toolCallId?: string): [string, PendingProcessToolUse] | undefined {
+  if (toolCallId) {
+    const mappedKey = pendingProcessByToolCallId.get(toolCallLookupKey(runId, toolCallId))
+    if (mappedKey) {
+      const pending = pendingProcessUses.get(mappedKey)
+      if (pending) return [mappedKey, pending]
+    }
+  }
+  return findLatestPendingProcess(runId)
+}
+
+function setPendingExec(mapEntryKey: string, pending: PendingExec) {
+  pendingExecs.set(mapEntryKey, pending)
+  pendingExecByToolCallId.set(toolCallLookupKey(pending.runId, pending.toolCallId), mapEntryKey)
+}
+
+function deletePendingExec(mapEntryKey: string, pending?: PendingExec) {
+  const existing = pending ?? pendingExecs.get(mapEntryKey)
+  if (existing) {
+    pendingExecByToolCallId.delete(toolCallLookupKey(existing.runId, existing.toolCallId))
+  }
+  pendingExecs.delete(mapEntryKey)
+}
+
+function setPendingProcess(mapEntryKey: string, pending: PendingProcessToolUse) {
+  pendingProcessUses.set(mapEntryKey, pending)
+  pendingProcessByToolCallId.set(toolCallLookupKey(pending.runId, pending.toolCallId), mapEntryKey)
+}
+
+function deletePendingProcess(mapEntryKey: string, pending?: PendingProcessToolUse) {
+  const existing = pending ?? pendingProcessUses.get(mapEntryKey)
+  if (existing) {
+    pendingProcessByToolCallId.delete(toolCallLookupKey(existing.runId, existing.toolCallId))
+  }
+  pendingProcessUses.delete(mapEntryKey)
 }
 
 function findLatestActiveExecForRun(runId: string): ActiveExec | undefined {
@@ -323,7 +420,8 @@ function isTerminalStatus(status: string | undefined): boolean {
     normalized.includes('fail') ||
     normalized.includes('error') ||
     normalized.includes('kill') ||
-    normalized.includes('terminat')
+    normalized.includes('terminat') ||
+    normalized.includes('timeout')
   )
 }
 
@@ -333,6 +431,7 @@ function parseBackgroundFlags(input: unknown): {
   yieldMs?: number
   timeout?: number
   workdir?: string
+  sessionId?: string
 } {
   const record = asRecord(input)
   if (!record) {
@@ -344,6 +443,7 @@ function parseBackgroundFlags(input: unknown): {
   const yieldMs = asNumber(record.yieldMs)
   const timeout = asNumber(record.timeout)
   const workdir = asString(record.workdir)
+  const sessionId = asString(record.sessionId)
 
   return {
     background,
@@ -351,16 +451,37 @@ function parseBackgroundFlags(input: unknown): {
     yieldMs,
     timeout,
     workdir,
+    sessionId,
   }
 }
 
-function handleExecToolUse(event: AgentEvent, data: UnknownRecord): MonitorExecEvent {
-  const execInput = data.input
-  const command = extractExecCommand(execInput)
-  const flags = parseBackgroundFlags(execInput)
+function statusFromResult(parsed: ParsedToolResult, isError?: boolean): string | undefined {
+  const status = parsed.status?.toLowerCase()
+  if (parsed.timedOut || status?.includes('timeout')) {
+    return 'timed_out'
+  }
+  if (status) return status
+  if (typeof parsed.exitCode === 'number') {
+    return parsed.exitCode === 0 ? 'succeeded' : 'failed'
+  }
+  if (isError) return 'failed'
+  return undefined
+}
+
+function handleExecToolUse(
+  event: AgentEvent,
+  input: unknown,
+  toolCallIdRaw?: string
+): MonitorExecEvent {
+  const command = extractExecCommand(input)
+  const flags = parseBackgroundFlags(input)
+  const toolCallId = normalizeToolCallId(event, toolCallIdRaw)
+  const execId = `exec-tool-${event.runId}-${sanitizeIdPart(toolCallId)}`
+  const pid = pidFromToolCallId(toolCallId, event.seq)
 
   const pendingExec: PendingExec = {
     toolUseSeq: event.seq,
+    toolCallId,
     runId: event.runId,
     sessionKey: event.sessionKey,
     command,
@@ -370,16 +491,18 @@ function handleExecToolUse(event: AgentEvent, data: UnknownRecord): MonitorExecE
     startedAt: event.ts,
     yieldMs: flags.yieldMs,
     timeout: flags.timeout,
+    sessionId: flags.sessionId,
+    pid,
   }
 
-  pendingExecs.set(mapKey(event.runId, event.seq), pendingExec)
+  setPendingExec(mapKey(event.runId, event.seq), pendingExec)
 
-  const execId = `exec-tool-${event.runId}-${event.seq}`
   return {
     id: `${execId}-started-${event.seq}`,
     execId,
     runId: event.runId,
-    pid: event.seq,
+    pid,
+    sessionId: pendingExec.sessionId,
     sessionKey: event.sessionKey,
     eventType: 'started',
     command,
@@ -388,20 +511,26 @@ function handleExecToolUse(event: AgentEvent, data: UnknownRecord): MonitorExecE
   }
 }
 
-function handleProcessToolUse(event: AgentEvent, data: UnknownRecord): MonitorExecEvent | null {
-  const input = asRecord(data.input)
-  const action = asString(input?.action)?.toLowerCase()
+function handleProcessToolUse(
+  event: AgentEvent,
+  input: unknown,
+  toolCallIdRaw?: string
+): MonitorExecEvent | null {
+  const inputRecord = asRecord(input)
+  const action = asString(inputRecord?.action)?.toLowerCase()
   if (!action) return null
 
-  const sessionId = asString(input?.sessionId)
+  const toolCallId = normalizeToolCallId(event, toolCallIdRaw)
+  const sessionId = asString(inputRecord?.sessionId)
   const pending: PendingProcessToolUse = {
     toolUseSeq: event.seq,
+    toolCallId,
     runId: event.runId,
     sessionKey: event.sessionKey,
     action,
     sessionId,
   }
-  pendingProcessUses.set(mapKey(event.runId, event.seq), pending)
+  setPendingProcess(mapKey(event.runId, event.seq), pending)
 
   if (action !== 'kill' || !sessionId) {
     return null
@@ -431,15 +560,21 @@ function handleProcessToolUse(event: AgentEvent, data: UnknownRecord): MonitorEx
   }
 }
 
-function handleExecToolResult(event: AgentEvent, pending: PendingExec, parsed: ParsedToolResult): MonitorExecEvent | null {
-  const execId = `exec-tool-${pending.runId}-${pending.toolUseSeq}`
+function handleExecToolResult(
+  event: AgentEvent,
+  pending: PendingExec,
+  parsed: ParsedToolResult,
+  isError?: boolean
+): MonitorExecEvent | null {
+  const execId = `exec-tool-${pending.runId}-${sanitizeIdPart(pending.toolCallId)}`
   const isBackground = pending.background || (pending.yieldMs ?? 0) > 0
   const sessionId = parsed.sessionId ?? pending.sessionId
+  const derivedStatus = statusFromResult(parsed, isError)
 
   const activeExec: ActiveExec = {
     execId,
     runId: pending.runId,
-    pid: pending.toolUseSeq,
+    pid: pending.pid,
     command: pending.command,
     sessionKey: pending.sessionKey,
     startedAt: pending.startedAt,
@@ -451,7 +586,8 @@ function handleExecToolResult(event: AgentEvent, pending: PendingExec, parsed: P
 
     const shouldComplete =
       parsed.completed === true ||
-      (parsed.running === false && (parsed.exitCode != null || isTerminalStatus(parsed.status)))
+      (parsed.running === false && (parsed.exitCode != null || isTerminalStatus(parsed.status))) ||
+      isTerminalStatus(derivedStatus)
 
     if (shouldComplete) {
       finalizeActiveExec(execId)
@@ -459,7 +595,7 @@ function handleExecToolResult(event: AgentEvent, pending: PendingExec, parsed: P
         id: `${execId}-completed-${event.seq}`,
         execId,
         runId: pending.runId,
-        pid: pending.toolUseSeq,
+        pid: pending.pid,
         sessionId,
         sessionKey: pending.sessionKey,
         eventType: 'completed',
@@ -467,8 +603,8 @@ function handleExecToolResult(event: AgentEvent, pending: PendingExec, parsed: P
         output: parsed.output,
         stream: parsed.stream,
         durationMs: parsed.durationMs ?? Math.max(0, event.ts - pending.startedAt),
-        exitCode: parsed.exitCode,
-        status: parsed.status,
+        exitCode: parsed.exitCode ?? (isError ? 1 : undefined),
+        status: derivedStatus,
         timestamp: event.ts,
       }
     }
@@ -479,7 +615,7 @@ function handleExecToolResult(event: AgentEvent, pending: PendingExec, parsed: P
       id: `${execId}-output-${event.seq}`,
       execId,
       runId: pending.runId,
-      pid: pending.toolUseSeq,
+      pid: pending.pid,
       sessionId,
       sessionKey: pending.sessionKey,
       eventType: 'output',
@@ -494,7 +630,7 @@ function handleExecToolResult(event: AgentEvent, pending: PendingExec, parsed: P
     id: `${execId}-completed-${event.seq}`,
     execId,
     runId: pending.runId,
-    pid: pending.toolUseSeq,
+    pid: pending.pid,
     sessionId,
     sessionKey: pending.sessionKey,
     eventType: 'completed',
@@ -502,13 +638,18 @@ function handleExecToolResult(event: AgentEvent, pending: PendingExec, parsed: P
     output: parsed.output,
     stream: parsed.stream,
     durationMs: parsed.durationMs ?? Math.max(0, event.ts - pending.startedAt),
-    exitCode: parsed.exitCode,
-    status: parsed.status,
+    exitCode: parsed.exitCode ?? (isError ? 1 : undefined),
+    status: derivedStatus,
     timestamp: event.ts,
   }
 }
 
-function handleProcessToolResult(event: AgentEvent, pending: PendingProcessToolUse, parsed: ParsedToolResult): MonitorExecEvent | null {
+function handleProcessToolResult(
+  event: AgentEvent,
+  pending: PendingProcessToolUse,
+  parsed: ParsedToolResult,
+  isError?: boolean
+): MonitorExecEvent | null {
   const sessionId = pending.sessionId ?? parsed.sessionId
 
   let active = sessionId
@@ -526,6 +667,8 @@ function handleProcessToolResult(event: AgentEvent, pending: PendingProcessToolU
     active = activeExecs.get(active.execId) || active
   }
 
+  const derivedStatus = statusFromResult(parsed, isError)
+
   if (pending.action === 'kill') {
     finalizeActiveExec(active.execId)
     return {
@@ -541,7 +684,7 @@ function handleProcessToolResult(event: AgentEvent, pending: PendingProcessToolU
       stream: parsed.stream,
       durationMs: parsed.durationMs ?? Math.max(0, event.ts - active.startedAt),
       exitCode: parsed.exitCode ?? 130,
-      status: parsed.status ?? 'terminated',
+      status: derivedStatus ?? 'terminated',
       timestamp: event.ts,
     }
   }
@@ -549,7 +692,7 @@ function handleProcessToolResult(event: AgentEvent, pending: PendingProcessToolU
   const shouldComplete =
     parsed.completed === true ||
     (parsed.running === false && (parsed.exitCode != null || isTerminalStatus(parsed.status))) ||
-    isTerminalStatus(parsed.status)
+    isTerminalStatus(derivedStatus)
 
   if (shouldComplete) {
     finalizeActiveExec(active.execId)
@@ -565,8 +708,8 @@ function handleProcessToolResult(event: AgentEvent, pending: PendingProcessToolU
       output: parsed.output,
       stream: parsed.stream,
       durationMs: parsed.durationMs ?? Math.max(0, event.ts - active.startedAt),
-      exitCode: parsed.exitCode,
-      status: parsed.status,
+      exitCode: parsed.exitCode ?? (isError ? 1 : undefined),
+      status: derivedStatus,
       timestamp: event.ts,
     }
   }
@@ -587,53 +730,159 @@ function handleProcessToolResult(event: AgentEvent, pending: PendingProcessToolU
   }
 }
 
-function handleToolUse(event: AgentEvent, data: UnknownRecord): MonitorExecEvent | null {
-  const toolName = asString(data.name)?.toLowerCase()
-  if (toolName === 'exec') {
-    return handleExecToolUse(event, data)
+function normalizeToolEvent(event: AgentEvent): NormalizedToolEvent | null {
+  const data = asRecord(event.data)
+  if (!data) return null
+
+  if (event.stream === 'tool') {
+    const phase = asString(data.phase)?.toLowerCase()
+    const toolName = asString(data.name)?.toLowerCase()
+    const toolCallId = asString(data.toolCallId)
+
+    if (phase === 'start') {
+      return {
+        phase: 'start',
+        toolName,
+        toolCallId,
+        payload: data.args,
+      }
+    }
+    if (phase === 'update') {
+      return {
+        phase: 'update',
+        toolName,
+        toolCallId,
+        payload: data.partialResult,
+        isError: asBoolean(data.isError),
+      }
+    }
+    if (phase === 'result') {
+      return {
+        phase: 'result',
+        toolName,
+        toolCallId,
+        payload: data.result,
+        isError: asBoolean(data.isError),
+      }
+    }
   }
-  if (toolName === 'process') {
-    return handleProcessToolUse(event, data)
+
+  const legacyType = asString(data.type)
+  if (legacyType === 'tool_use') {
+    return {
+      phase: 'start',
+      toolName: asString(data.name)?.toLowerCase(),
+      toolCallId: asString(data.toolCallId) ?? asString(data.toolUseId),
+      payload: data.input,
+    }
+  }
+
+  if (legacyType === 'tool_result') {
+    return {
+      phase: 'result',
+      toolName: asString(data.name)?.toLowerCase(),
+      toolCallId: asString(data.toolCallId) ?? asString(data.toolUseId),
+      payload: data.result ?? data.content,
+      isError: asBoolean(data.isError),
+    }
+  }
+
+  return null
+}
+
+function handleToolStart(event: AgentEvent, tool: NormalizedToolEvent): MonitorExecEvent | null {
+  if (tool.toolName === 'exec' || tool.toolName === 'bash') {
+    return handleExecToolUse(event, tool.payload, tool.toolCallId)
+  }
+  if (tool.toolName === 'process') {
+    return handleProcessToolUse(event, tool.payload, tool.toolCallId)
   }
   return null
 }
 
-function handleToolResult(event: AgentEvent, data: UnknownRecord): MonitorExecEvent | null {
-  const latestExec = findLatestPendingExec(event.runId)
-  const latestProcess = findLatestPendingProcess(event.runId)
+function handleToolUpdate(event: AgentEvent, tool: NormalizedToolEvent): MonitorExecEvent | null {
+  if (!tool.payload) return null
+  const parsed = parseToolResult(tool.payload)
 
-  if (!latestExec && !latestProcess) return null
+  if (tool.toolName === 'exec' || tool.toolName === 'bash') {
+    const pendingExec = findPendingExec(event.runId, tool.toolCallId)
+    if (!pendingExec) return null
 
-  const parsed = parseToolResult(data.content)
-
-  if (latestProcess && (!latestExec || latestProcess[1].toolUseSeq > latestExec[1].toolUseSeq)) {
-    pendingProcessUses.delete(latestProcess[0])
-    return handleProcessToolResult(event, latestProcess[1], parsed)
+    const [, pending] = pendingExec
+    if (!parsed.output) return null
+    const execId = `exec-tool-${pending.runId}-${sanitizeIdPart(pending.toolCallId)}`
+    return {
+      id: `${execId}-output-${event.seq}`,
+      execId,
+      runId: pending.runId,
+      pid: pending.pid,
+      sessionId: parsed.sessionId ?? pending.sessionId,
+      sessionKey: pending.sessionKey,
+      eventType: 'output',
+      stream: parsed.stream,
+      output: parsed.output,
+      timestamp: event.ts,
+    }
   }
 
-  if (latestExec) {
-    pendingExecs.delete(latestExec[0])
-    return handleExecToolResult(event, latestExec[1], parsed)
+  if (tool.toolName === 'process') {
+    const pendingProcess = findPendingProcess(event.runId, tool.toolCallId)
+    if (!pendingProcess) return null
+    return handleProcessToolResult(event, pendingProcess[1], parsed, tool.isError)
   }
 
-  if (latestProcess) {
-    pendingProcessUses.delete(latestProcess[0])
-    return handleProcessToolResult(event, latestProcess[1], parsed)
+  return null
+}
+
+function handleToolResult(event: AgentEvent, tool: NormalizedToolEvent): MonitorExecEvent | null {
+  const pendingExec = findPendingExec(event.runId, tool.toolCallId)
+  const pendingProcess = findPendingProcess(event.runId, tool.toolCallId)
+  const parsed = parseToolResult(tool.payload)
+
+  if (tool.toolName === 'process') {
+    if (!pendingProcess) return null
+    deletePendingProcess(pendingProcess[0], pendingProcess[1])
+    return handleProcessToolResult(event, pendingProcess[1], parsed, tool.isError)
+  }
+
+  if (tool.toolName === 'exec' || tool.toolName === 'bash') {
+    if (!pendingExec) return null
+    deletePendingExec(pendingExec[0], pendingExec[1])
+    return handleExecToolResult(event, pendingExec[1], parsed, tool.isError)
+  }
+
+  if (pendingProcess && (!pendingExec || pendingProcess[1].toolUseSeq > pendingExec[1].toolUseSeq)) {
+    deletePendingProcess(pendingProcess[0], pendingProcess[1])
+    return handleProcessToolResult(event, pendingProcess[1], parsed, tool.isError)
+  }
+
+  if (pendingExec) {
+    deletePendingExec(pendingExec[0], pendingExec[1])
+    return handleExecToolResult(event, pendingExec[1], parsed, tool.isError)
+  }
+
+  if (pendingProcess) {
+    deletePendingProcess(pendingProcess[0], pendingProcess[1])
+    return handleProcessToolResult(event, pendingProcess[1], parsed, tool.isError)
   }
 
   return null
 }
 
 export function extractExecFromToolEvent(event: AgentEvent): MonitorExecEvent | null {
-  const data = asRecord(event.data)
-  if (!data) return null
+  const toolEvent = normalizeToolEvent(event)
+  if (!toolEvent) return null
 
-  const type = asString(data.type)
-  if (type === 'tool_use') {
-    return handleToolUse(event, data)
+  if (toolEvent.phase === 'start') {
+    return handleToolStart(event, toolEvent)
   }
-  if (type === 'tool_result') {
-    return handleToolResult(event, data)
+
+  if (toolEvent.phase === 'update') {
+    return handleToolUpdate(event, toolEvent)
+  }
+
+  if (toolEvent.phase === 'result') {
+    return handleToolResult(event, toolEvent)
   }
 
   return null

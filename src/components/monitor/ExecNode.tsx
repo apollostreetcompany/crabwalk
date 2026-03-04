@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { Handle, Position } from '@xyflow/react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { CheckCircle, Copy, Check, Loader2, Terminal, XCircle } from 'lucide-react'
+import { CheckCircle, Copy, Check, Loader2, Terminal, XCircle, TimerOff } from 'lucide-react'
 import type { MonitorExecProcess, MonitorExecOutputChunk } from '~/integrations/openclaw'
 
 interface ExecNodeProps {
@@ -70,7 +70,15 @@ const statusConfig: Record<
     badgeColor: 'bg-neon-mint/15 text-neon-mint',
     iconColor: 'text-neon-mint',
     animate: false,
-    label: 'Completed',
+    label: 'Succeeded',
+  },
+  succeeded: {
+    icon: CheckCircle,
+    borderColor: 'border-neon-mint',
+    badgeColor: 'bg-neon-mint/15 text-neon-mint',
+    iconColor: 'text-neon-mint',
+    animate: false,
+    label: 'Succeeded',
   },
   failed: {
     icon: XCircle,
@@ -79,6 +87,14 @@ const statusConfig: Record<
     iconColor: 'text-crab-400',
     animate: false,
     label: 'Failed',
+  },
+  timed_out: {
+    icon: TimerOff,
+    borderColor: 'border-neon-peach',
+    badgeColor: 'bg-neon-peach/15 text-neon-peach',
+    iconColor: 'text-neon-peach',
+    animate: false,
+    label: 'Timed Out',
   },
 }
 

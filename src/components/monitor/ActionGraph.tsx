@@ -15,7 +15,7 @@ import {
   MarkerType,
   ReactFlowProvider,
 } from '@xyflow/react'
-import { LayoutGrid, ArrowRightLeft, ArrowUpDown, Crosshair } from 'lucide-react'
+import { LayoutGrid, ArrowRightLeft, ArrowUpDown, Crosshair, Wrench, MessageSquare, Sparkles } from 'lucide-react'
 import '@xyflow/react/dist/style.css'
 import { SessionNode } from './SessionNode'
 import { ActionNode } from './ActionNode'
@@ -105,6 +105,9 @@ function ActionGraphInner({
   // Follow mode: auto-pan to new nodes
   const [followMode, setFollowMode] = useState(false)
   const isAnimatingRef = useRef(false)
+  const [meaningfulOnly, setMeaningfulOnly] = useState(true)
+  const [showToolCalls, setShowToolCalls] = useState(false)
+  const [showStreaming, setShowStreaming] = useState(false)
 
   // Get ReactFlow instance for viewport control
   const { setCenter } = useReactFlow()
@@ -120,14 +123,54 @@ function ActionGraphInner({
 
   // Filter actions for selected session, or show all if none selected
   const visibleActions = useMemo(() => {
-    if (!selectedSession) return actions.slice(-50)
-    return actions.filter((a) => a.sessionKey === selectedSession)
-  }, [actions, selectedSession])
+    let scoped = selectedSession
+      ? actions.filter((a) => a.sessionKey === selectedSession)
+      : actions
+
+    if (!showToolCalls) {
+      scoped = scoped.filter((a) => a.type !== 'tool_call' && a.type !== 'tool_result')
+    }
+
+    if (!showStreaming) {
+      scoped = scoped.filter((a) => a.type !== 'streaming')
+    }
+
+    if (meaningfulOnly) {
+      scoped = scoped.filter((a) => {
+        if (a.type === 'error' || a.type === 'aborted' || a.type === 'start') return true
+        if (a.type === 'complete') {
+          if (typeof a.duration === 'number' && a.duration >= 4000) return true
+          if (typeof a.stopReason === 'string' && a.stopReason.trim()) return true
+          if ((a.outputTokens ?? 0) > 0 || (a.inputTokens ?? 0) > 0) return true
+          return selectedSession != null
+        }
+        return false
+      })
+    }
+
+    if (!selectedSession) {
+      return scoped.slice(-120)
+    }
+    return scoped.slice(-200)
+  }, [actions, selectedSession, showToolCalls, showStreaming, meaningfulOnly])
 
   const visibleExecs = useMemo(() => {
-    if (!selectedSession) return execs.slice(-50)
-    return execs.filter((exec) => exec.sessionKey === selectedSession)
-  }, [execs, selectedSession])
+    const scoped = selectedSession
+      ? execs.filter((exec) => exec.sessionKey === selectedSession)
+      : execs
+
+    if (!meaningfulOnly || selectedSession) {
+      return scoped.slice(-160)
+    }
+
+    const priority = scoped.filter((exec) =>
+      exec.status === 'running' || exec.status === 'failed' || exec.status === 'timed_out'
+    )
+    const nonPriority = scoped.filter((exec) =>
+      exec.status !== 'running' && exec.status !== 'failed' && exec.status !== 'timed_out'
+    )
+    return [...priority, ...nonPriority.slice(-60)].slice(-160)
+  }, [execs, selectedSession, meaningfulOnly])
 
   // Build nodes
   const rawNodes = useMemo(() => {
@@ -324,12 +367,19 @@ function ActionGraphInner({
             style: { stroke: '#00ffd5', strokeDasharray: '4 4' },
             markerEnd: { type: MarkerType.ArrowClosed, color: '#00ffd5' },
           }
+        case 'timed_out':
+          return {
+            animated: false,
+            style: { stroke: '#ffb399' },
+            markerEnd: { type: MarkerType.ArrowClosed, color: '#ffb399' },
+          }
         case 'failed':
           return {
             animated: false,
             style: { stroke: '#ef4444' },
             markerEnd: { type: MarkerType.ArrowClosed, color: '#ef4444' },
           }
+        case 'succeeded':
         case 'completed':
         default:
           return {
@@ -785,6 +835,39 @@ function ActionGraphInner({
         />
         <div className="absolute top-2 right-2 z-10 flex gap-1.5">
           <button
+            onClick={() => setMeaningfulOnly((prev) => !prev)}
+            title={meaningfulOnly ? 'Showing meaningful activity' : 'Showing all activity'}
+            className={`p-1.5 rounded border shadow-lg cursor-pointer transition-colors ${
+              meaningfulOnly
+                ? 'bg-neon-mint/20 border-neon-mint text-neon-mint'
+                : 'bg-shell-800 border-shell-700 text-gray-300 hover:bg-shell-700'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => setShowToolCalls((prev) => !prev)}
+            title={showToolCalls ? 'Tool call nodes visible' : 'Hide noisy tool call nodes'}
+            className={`p-1.5 rounded border shadow-lg cursor-pointer transition-colors ${
+              showToolCalls
+                ? 'bg-neon-lavender/20 border-neon-lavender text-neon-lavender'
+                : 'bg-shell-800 border-shell-700 text-gray-300 hover:bg-shell-700'
+            }`}
+          >
+            <Wrench className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => setShowStreaming((prev) => !prev)}
+            title={showStreaming ? 'Streaming nodes visible' : 'Hide streaming noise'}
+            className={`p-1.5 rounded border shadow-lg cursor-pointer transition-colors ${
+              showStreaming
+                ? 'bg-pastel-sky/20 border-pastel-sky text-pastel-sky'
+                : 'bg-shell-800 border-shell-700 text-gray-300 hover:bg-shell-700'
+            }`}
+          >
+            <MessageSquare className="w-4 h-4" />
+          </button>
+          <button
             onClick={() => setFollowMode((prev) => !prev)}
             title={followMode ? 'Following new nodes (click to disable)' : 'Follow new nodes'}
             className={`p-1.5 rounded border shadow-lg cursor-pointer transition-colors ${
@@ -826,6 +909,7 @@ function ActionGraphInner({
               const status = (node.data as unknown as MonitorExecProcess).status
               if (status === 'running') return '#00ffd5'
               if (status === 'failed') return '#ef4444'
+              if (status === 'timed_out') return '#ffb399'
               return '#98ffc8'
             }
             return '#52526e'

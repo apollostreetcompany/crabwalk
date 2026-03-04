@@ -7,8 +7,9 @@ import {
   sign,
 } from 'crypto'
 import type { ConnectChallengePayload, ConnectDevice } from './protocol'
+import { resolveCrabwalkDataDir } from './data-dir'
 
-const DATA_DIR = path.join(process.cwd(), 'data')
+const DATA_DIR = resolveCrabwalkDataDir()
 const DEVICE_IDENTITY_FILE = path.join(DATA_DIR, 'device-identity.json')
 
 interface StoredDeviceIdentity {

@@ -24,6 +24,7 @@ import {
   StatusIndicator,
   MobileSessionDrawer,
   MobileMonitorToolbar,
+  WorkerSummaryPanel,
 } from '~/components/monitor'
 import { CrabIdleAnimation } from '~/components/ani'
 import { useIsMobile } from '~/hooks/useIsMobile'
@@ -91,6 +92,7 @@ function MonitorPage() {
   const [persistenceStartedAt, setPersistenceStartedAt] = useState<number | null>(null)
   const [persistenceSessionCount, setPersistenceSessionCount] = useState(0)
   const [persistenceActionCount, setPersistenceActionCount] = useState(0)
+  const [persistenceExecCount, setPersistenceExecCount] = useState(0)
 
   // Sidebar collapse state - default to collapsed
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true)
@@ -113,7 +115,12 @@ function MonitorPage() {
 
   // Count clearable items (completed/failed execs)
   const completedCount = useMemo(() => {
-    return execs.filter(e => e.status === 'completed' || e.status === 'failed').length
+    return execs.filter(e =>
+      e.status === 'completed' ||
+      e.status === 'succeeded' ||
+      e.status === 'failed' ||
+      e.status === 'timed_out'
+    ).length
   }, [execs])
 
   // Handler for clearing completed execs
@@ -147,6 +154,7 @@ function MonitorPage() {
       setPersistenceStartedAt(status.startedAt)
       setPersistenceSessionCount(status.sessionCount)
       setPersistenceActionCount(status.actionCount)
+      setPersistenceExecCount(status.execEventCount)
     } catch {
       // ignore
     }
@@ -225,6 +233,7 @@ function MonitorPage() {
       setPersistenceStartedAt(status.startedAt)
       setPersistenceSessionCount(status.sessionCount)
       setPersistenceActionCount(status.actionCount)
+      setPersistenceExecCount(status.execEventCount)
     } catch (e) {
       console.error('Failed to hydrate:', e)
     }
@@ -346,6 +355,7 @@ function MonitorPage() {
       await trpc.openclaw.persistenceClear.mutate()
       setPersistenceSessionCount(0)
       setPersistenceActionCount(0)
+      setPersistenceExecCount(0)
       clearCollections()
     } catch (e) {
       console.error('Failed to clear persistence:', e)
@@ -375,6 +385,7 @@ function MonitorPage() {
         setPersistenceStartedAt(status.startedAt)
         setPersistenceSessionCount(status.sessionCount)
         setPersistenceActionCount(status.actionCount)
+        setPersistenceExecCount(status.execEventCount)
       } catch {
         // ignore
       }
@@ -538,6 +549,7 @@ function MonitorPage() {
             persistenceStartedAt={persistenceStartedAt}
             persistenceSessionCount={persistenceSessionCount}
             persistenceActionCount={persistenceActionCount}
+            persistenceExecCount={persistenceExecCount}
             gatewayEndpoint={gatewayEndpoint}
             open={settingsOpen}
             onOpenChange={setSettingsOpen}
@@ -582,6 +594,13 @@ function MonitorPage() {
 
         {/* Graph area */}
         <div className={`flex-1 relative ${isMobile ? 'pb-20' : ''}`}>
+          {!isMobile && (
+            <WorkerSummaryPanel
+              sessions={sessions}
+              actions={actions}
+              execs={execs}
+            />
+          )}
           <ActionGraph
             sessions={sessions}
             actions={actions}

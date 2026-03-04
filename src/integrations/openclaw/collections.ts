@@ -123,14 +123,26 @@ function backfillExecSessionKey(runId: string, sessionKey: string) {
 }
 
 function mapExecStatus(exitCode?: number, status?: string): MonitorExecProcessStatus {
-  if (typeof exitCode === 'number' && exitCode !== 0) return 'failed'
   if (typeof status === 'string') {
     const normalized = status.toLowerCase()
-    if (normalized.includes('fail') || normalized.includes('error')) {
+    if (normalized.includes('timeout') || normalized === 'timed_out') {
+      return 'timed_out'
+    }
+    if (normalized.includes('success') || normalized.includes('succeed') || normalized.includes('complete')) {
+      return 'succeeded'
+    }
+    if (normalized.includes('fail') || normalized.includes('error') || normalized.includes('denied')) {
       return 'failed'
     }
   }
-  return 'completed'
+  if (typeof exitCode === 'number') {
+    return exitCode === 0 ? 'succeeded' : 'failed'
+  }
+  return 'succeeded'
+}
+
+function isClearableExecStatus(status: MonitorExecProcess['status']): boolean {
+  return status === 'succeeded' || status === 'completed' || status === 'failed' || status === 'timed_out'
 }
 
 function capExecOutputs(outputs: MonitorExecOutputChunk[]): {
@@ -471,7 +483,7 @@ export function clearCollections() {
 export function getCompletedExecCount(): number {
   let count = 0
   for (const exec of execsCollection.state.values()) {
-    if (exec.status === 'completed' || exec.status === 'failed') {
+    if (isClearableExecStatus(exec.status)) {
       count++
     }
   }
@@ -483,7 +495,7 @@ export function getCompletedExecCount(): number {
 export function clearCompletedExecs(): number {
   const toDelete: string[] = []
   for (const exec of execsCollection.state.values()) {
-    if (exec.status === 'completed' || exec.status === 'failed') {
+    if (isClearableExecStatus(exec.status)) {
       toDelete.push(exec.id)
     }
   }

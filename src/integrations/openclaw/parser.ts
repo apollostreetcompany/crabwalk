@@ -13,6 +13,32 @@ import type {
 import { parseSessionKey } from './protocol'
 import { extractExecFromToolEvent } from './exec-extractor'
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  return value as Record<string, unknown>
+}
+
+function readToolResultText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((entry) => readToolResultText(entry))
+      .filter((entry): entry is string => Boolean(entry))
+    return parts.length > 0 ? parts.join('') : undefined
+  }
+  const record = asRecord(value)
+  if (!record) return undefined
+  if (typeof record.text === 'string') return record.text
+  if (typeof record.content === 'string') return record.content
+  if (Array.isArray(record.content)) {
+    const parts = record.content
+      .map((entry) => readToolResultText(entry))
+      .filter((entry): entry is string => Boolean(entry))
+    return parts.length > 0 ? parts.join('') : undefined
+  }
+  return undefined
+}
+
 export function sessionInfoToMonitor(info: SessionInfo): MonitorSession {
   const parsed = parseSessionKey(info.key)
   return {
@@ -70,14 +96,15 @@ export function chatEventToAction(event: ChatEvent): MonitorAction {
             const b = block as Record<string, unknown>
             if (b.type === 'text' && typeof b.text === 'string') {
               texts.push(b.text)
-            } else if (b.type === 'tool_use') {
+            } else if (b.type === 'tool_use' || b.type === 'tool_call') {
               action.type = 'tool_call'
               action.toolName = String(b.name || 'unknown')
-              action.toolArgs = b.input
+              action.toolArgs = b.input ?? b.arguments ?? b.args
             } else if (b.type === 'tool_result') {
               action.type = 'tool_result'
-              if (typeof b.content === 'string') {
-                texts.push(b.content)
+              const toolText = readToolResultText(b.content)
+              if (toolText) {
+                texts.push(toolText)
               }
             }
           }
@@ -120,6 +147,19 @@ export function agentEventToAction(event: AgentEvent): MonitorAction {
       type = 'complete'
       // No placeholder content - preserve streamed content from assistant events
       endedAt = typeof data.endedAt === 'number' ? data.endedAt : event.ts
+    }
+  } else if (event.stream === 'tool') {
+    const phase = typeof data.phase === 'string' ? data.phase : ''
+    toolName = String(data.name || 'unknown')
+
+    if (phase === 'start') {
+      type = 'tool_call'
+      toolArgs = data.args
+      content = `Tool: ${toolName}`
+    } else if (phase === 'update' || phase === 'result') {
+      type = 'tool_result'
+      const source = phase === 'update' ? data.partialResult : data.result
+      content = readToolResultText(source)
     }
   } else if (data.type === 'tool_use') {
     type = 'tool_call'
@@ -205,7 +245,9 @@ export function parseEventFrame(
     }
 
     // Process tool events (tool_use, tool_result)
-    if (agentEvent.data?.type === 'tool_use' || agentEvent.data?.type === 'tool_result') {
+    const isLegacyToolEvent = agentEvent.data?.type === 'tool_use' || agentEvent.data?.type === 'tool_result'
+    const isToolStreamEvent = agentEvent.stream === 'tool'
+    if (isLegacyToolEvent || isToolStreamEvent) {
       const execEvent = extractExecFromToolEvent(agentEvent)
       return {
         action: agentEventToAction(agentEvent),

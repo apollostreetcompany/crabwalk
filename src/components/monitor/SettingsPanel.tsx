@@ -12,6 +12,7 @@ interface SettingsPanelProps {
   persistenceStartedAt: number | null
   persistenceSessionCount: number
   persistenceActionCount: number
+  persistenceExecCount: number
   gatewayEndpoint: string
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -38,6 +39,7 @@ export function SettingsPanel({
   persistenceStartedAt,
   persistenceSessionCount,
   persistenceActionCount,
+  persistenceExecCount,
   gatewayEndpoint,
   open,
   onOpenChange,
@@ -192,6 +194,9 @@ export function SettingsPanel({
                     <div>
                       <span className="text-crab-600">&gt;</span> {persistenceActionCount} actions
                     </div>
+                    <div>
+                      <span className="text-crab-600">&gt;</span> {persistenceExecCount} exec events
+                    </div>
                   </div>
 
                   <div className="flex gap-2 mb-2">
@@ -216,7 +221,7 @@ export function SettingsPanel({
 
                   <button
                     onClick={onPersistenceClear}
-                    disabled={persistenceSessionCount === 0 && persistenceActionCount === 0}
+                    disabled={persistenceSessionCount === 0 && persistenceActionCount === 0 && persistenceExecCount === 0}
                     className="w-full flex items-center justify-center gap-2 px-3 py-2 font-display text-xs uppercase tracking-wide bg-shell-800 hover:bg-crab-900/50 rounded-lg transition-all disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     <Trash2 size={12} />
